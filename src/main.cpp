@@ -3,30 +3,65 @@
 #include "supabase_client.hpp"
 #include <string>
 #include <vector>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <chrono>
+#include <memory>
 
 struct AppState {
     brse::SupabaseClient client;
     brse::UserSession session;
     std::vector<brse::RoomInfo> rooms;
     std::string activeRoomId = "geral";
-    bool isLoggedIn = false;
+    std::string lastRenderedHash;
+    std::atomic<bool> isLoggedIn{false};
+    std::atomic<bool> alive{true};
+    std::mutex stateMutex;
+    std::jthread pollThread;
 
     GtkWidget* window = nullptr;
     GtkWidget* stack = nullptr;
     GtkWidget* emailEntry = nullptr;
     GtkWidget* passEntry = nullptr;
+    GtkWidget* loginBtn = nullptr;
     GtkWidget* statusLabel = nullptr;
 
     GtkWidget* roomListBox = nullptr;
     GtkWidget* roomHeaderLabel = nullptr;
     GtkWidget* messagesBox = nullptr;
     GtkWidget* msgEntry = nullptr;
+    GtkWidget* sendBtn = nullptr;
     GtkWidget* userFooterLabel = nullptr;
 };
 
-static void reloadMessages(AppState* app) {
-    if (!app || !app->isLoggedIn) return;
-    auto msgs = app->client.fetchMessages(app->session, app->activeRoomId);
+struct UiMessageBatch {
+    AppState* app;
+    std::string roomId;
+    std::vector<brse::ChatMessage> messages;
+};
+
+static std::string computeBatchHash(const std::string& roomId, const std::vector<brse::ChatMessage>& msgs) {
+    std::string acc = roomId + "|" + std::to_string(msgs.size()) + "|";
+    if (!msgs.empty()) {
+        acc += msgs.back().id + "|" + msgs.back().text;
+    }
+    return acc;
+}
+
+static gboolean applyMessagesOnMainThread(gpointer rawData) {
+    std::unique_ptr<UiMessageBatch> batch(static_cast<UiMessageBatch*>(rawData));
+    AppState* app = batch->app;
+    if (!app || !app->alive.load() || !app->isLoggedIn.load()) return G_SOURCE_REMOVE;
+
+    {
+        std::lock_guard<std::mutex> lock(app->stateMutex);
+        if (batch->roomId != app->activeRoomId) return G_SOURCE_REMOVE;
+
+        std::string newHash = computeBatchHash(batch->roomId, batch->messages);
+        if (newHash == app->lastRenderedHash) return G_SOURCE_REMOVE;
+        app->lastRenderedHash = std::move(newHash);
+    }
 
     GtkWidget* child = gtk_widget_get_first_child(app->messagesBox);
     while (child) {
@@ -35,7 +70,7 @@ static void reloadMessages(AppState* app) {
         child = next;
     }
 
-    for (const auto& m : msgs) {
+    for (const auto& m : batch->messages) {
         GtkWidget* row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
         gtk_widget_set_margin_start(row, 12);
         gtk_widget_set_margin_end(row, 12);
@@ -56,14 +91,38 @@ static void reloadMessages(AppState* app) {
         gtk_box_append(GTK_BOX(row), body);
         gtk_box_append(GTK_BOX(app->messagesBox), row);
     }
+    return G_SOURCE_REMOVE;
 }
 
-static gboolean pollTimerCallback(gpointer data) {
-    auto* app = static_cast<AppState*>(data);
-    if (app && app->isLoggedIn) {
-        reloadMessages(app);
+static void fetchAndDispatchMessages(AppState* app) {
+    if (!app || !app->alive.load() || !app->isLoggedIn.load()) return;
+
+    brse::UserSession sessCopy;
+    std::string roomCopy;
+    {
+        std::lock_guard<std::mutex> lock(app->stateMutex);
+        sessCopy = app->session;
+        roomCopy = app->activeRoomId;
     }
-    return G_SOURCE_CONTINUE;
+
+    auto msgs = app->client.fetchMessages(sessCopy, roomCopy);
+    if (!app->alive.load()) return;
+
+    auto* batch = new UiMessageBatch{app, std::move(roomCopy), std::move(msgs)};
+    g_idle_add(applyMessagesOnMainThread, batch);
+}
+
+static void startBackgroundPoller(AppState* app) {
+    app->pollThread = std::jthread([app](std::stop_token st) {
+        while (!st.stop_requested() && app->alive.load()) {
+            if (app->isLoggedIn.load()) {
+                fetchAndDispatchMessages(app);
+            }
+            for (int i = 0; i < 30 && !st.stop_requested() && app->alive.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+    });
 }
 
 static void onRoomSelected(GtkListBox*, GtkListBoxRow* row, gpointer data) {
@@ -71,22 +130,40 @@ static void onRoomSelected(GtkListBox*, GtkListBoxRow* row, gpointer data) {
     if (!app || !row) return;
     int idx = gtk_list_box_row_get_index(row);
     if (idx >= 0 && static_cast<size_t>(idx) < app->rooms.size()) {
-        app->activeRoomId = app->rooms[idx].id;
-        std::string title = "# " + app->rooms[idx].name + "  •  C++23 + GTK4 E2EE";
+        std::string title;
+        {
+            std::lock_guard<std::mutex> lock(app->stateMutex);
+            app->activeRoomId = app->rooms[idx].id;
+            app->lastRenderedHash.clear();
+            title = "# " + app->rooms[idx].name + "  •  C++23 + GTK4 E2EE";
+        }
         gtk_label_set_text(GTK_LABEL(app->roomHeaderLabel), title.c_str());
-        reloadMessages(app);
+        std::thread([app]() { fetchAndDispatchMessages(app); }).detach();
     }
 }
 
 static void onSendClicked(GtkWidget*, gpointer data) {
     auto* app = static_cast<AppState*>(data);
-    if (!app || !app->isLoggedIn) return;
+    if (!app || !app->isLoggedIn.load()) return;
     const char* txt = gtk_editable_get_text(GTK_EDITABLE(app->msgEntry));
     if (!txt || txt[0] == '\0') return;
+
     std::string msg(txt);
     gtk_editable_set_text(GTK_EDITABLE(app->msgEntry), "");
-    app->client.sendMessage(app->session, app->activeRoomId, msg);
-    reloadMessages(app);
+
+    brse::UserSession sessCopy;
+    std::string roomCopy;
+    {
+        std::lock_guard<std::mutex> lock(app->stateMutex);
+        sessCopy = app->session;
+        roomCopy = app->activeRoomId;
+    }
+
+    std::thread([app, sessCopy, roomCopy, msg = std::move(msg)]() {
+        if (!app->alive.load()) return;
+        app->client.sendMessage(sessCopy, roomCopy, msg);
+        fetchAndDispatchMessages(app);
+    }).detach();
 }
 
 static void onInsertUtil(GtkWidget* btn, gpointer data) {
@@ -105,15 +182,29 @@ static void onInsertUtil(GtkWidget* btn, gpointer data) {
     gtk_editable_set_text(GTK_EDITABLE(app->msgEntry), current.c_str());
 }
 
-static void onLoginClicked(GtkWidget*, gpointer data) {
-    auto* app = static_cast<AppState*>(data);
-    const char* email = gtk_editable_get_text(GTK_EDITABLE(app->emailEntry));
-    const char* pass = gtk_editable_get_text(GTK_EDITABLE(app->passEntry));
-    std::string err;
+struct LoginResult {
+    AppState* app;
+    bool ok;
+    brse::UserSession session;
+    std::vector<brse::RoomInfo> rooms;
+    std::string error;
+};
 
-    if (app->client.signInWithEmail(email ? email : "", pass ? pass : "", app->session, err)) {
-        app->isLoggedIn = true;
-        app->rooms = app->client.fetchRooms(app->session);
+static gboolean finishLoginOnMainThread(gpointer rawData) {
+    std::unique_ptr<LoginResult> res(static_cast<LoginResult*>(rawData));
+    AppState* app = res->app;
+    if (!app || !app->alive.load()) return G_SOURCE_REMOVE;
+
+    gtk_widget_set_sensitive(app->loginBtn, TRUE);
+
+    if (res->ok) {
+        {
+            std::lock_guard<std::mutex> lock(app->stateMutex);
+            app->session = std::move(res->session);
+            app->rooms = std::move(res->rooms);
+            app->lastRenderedHash.clear();
+        }
+        app->isLoggedIn.store(true);
 
         for (const auto& r : app->rooms) {
             std::string label = "# " + r.name;
@@ -128,10 +219,47 @@ static void onLoginClicked(GtkWidget*, gpointer data) {
         std::string userInfo = app->session.displayName + " (@" + app->session.alias + ")";
         gtk_label_set_text(GTK_LABEL(app->userFooterLabel), userInfo.c_str());
         gtk_stack_set_visible_child_name(GTK_STACK(app->stack), "chat");
-        reloadMessages(app);
-        g_timeout_add_seconds(3, pollTimerCallback, app);
+
+        if (!app->pollThread.joinable()) {
+            startBackgroundPoller(app);
+        }
     } else {
-        gtk_label_set_text(GTK_LABEL(app->statusLabel), err.c_str());
+        gtk_label_set_text(GTK_LABEL(app->statusLabel), res->error.c_str());
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void onLoginClicked(GtkWidget*, gpointer data) {
+    auto* app = static_cast<AppState*>(data);
+    const char* email = gtk_editable_get_text(GTK_EDITABLE(app->emailEntry));
+    const char* pass = gtk_editable_get_text(GTK_EDITABLE(app->passEntry));
+
+    std::string emailStr = email ? email : "";
+    std::string passStr = pass ? pass : "";
+    gtk_widget_set_sensitive(app->loginBtn, FALSE);
+    gtk_label_set_text(GTK_LABEL(app->statusLabel), "Autenticando...");
+
+    std::thread([app, emailStr = std::move(emailStr), passStr = std::move(passStr)]() {
+        auto* res = new LoginResult{app, false, {}, {}, ""};
+        if (app->client.signInWithEmail(emailStr, passStr, res->session, res->error)) {
+            res->ok = true;
+            res->rooms = app->client.fetchRooms(res->session);
+        }
+        if (app->alive.load()) {
+            g_idle_add(finishLoginOnMainThread, res);
+        } else {
+            delete res;
+        }
+    }).detach();
+}
+
+static void onWindowDestroy(GtkWidget*, gpointer data) {
+    auto* app = static_cast<AppState*>(data);
+    if (!app) return;
+    app->alive.store(false);
+    if (app->pollThread.joinable()) {
+        app->pollThread.request_stop();
+        app->pollThread.join();
     }
 }
 
@@ -140,6 +268,7 @@ static void activate(GtkApplication* gtkApp, gpointer userData) {
     app->window = gtk_application_window_new(gtkApp);
     gtk_window_set_title(GTK_WINDOW(app->window), "BRSE Messenger — Linux Native (C++23 + GTK4)");
     gtk_window_set_default_size(GTK_WINDOW(app->window), 1140, 700);
+    g_signal_connect(app->window, "destroy", G_CALLBACK(onWindowDestroy), app);
 
     app->stack = gtk_stack_new();
     gtk_window_set_child(GTK_WINDOW(app->window), app->stack);
@@ -156,15 +285,15 @@ static void activate(GtkApplication* gtkApp, gpointer userData) {
     app->passEntry = gtk_password_entry_new();
     gtk_password_entry_set_show_peek_icon(GTK_PASSWORD_ENTRY(app->passEntry), TRUE);
 
-    GtkWidget* loginBtn = gtk_button_new_with_label("Entrar na Conta");
-    g_signal_connect(loginBtn, "clicked", G_CALLBACK(onLoginClicked), app);
+    app->loginBtn = gtk_button_new_with_label("Entrar na Conta");
+    g_signal_connect(app->loginBtn, "clicked", G_CALLBACK(onLoginClicked), app);
     app->statusLabel = gtk_label_new("");
 
     gtk_box_append(GTK_BOX(loginBox), title);
     gtk_box_append(GTK_BOX(loginBox), sub);
     gtk_box_append(GTK_BOX(loginBox), app->emailEntry);
     gtk_box_append(GTK_BOX(loginBox), app->passEntry);
-    gtk_box_append(GTK_BOX(loginBox), loginBtn);
+    gtk_box_append(GTK_BOX(loginBox), app->loginBtn);
     gtk_box_append(GTK_BOX(loginBox), app->statusLabel);
     gtk_stack_add_named(GTK_STACK(app->stack), loginBox, "login");
 
@@ -203,11 +332,11 @@ static void activate(GtkApplication* gtkApp, gpointer userData) {
     gtk_entry_set_placeholder_text(GTK_ENTRY(app->msgEntry), "Mensagem cifrada AES-256-GCM...");
     g_signal_connect(app->msgEntry, "activate", G_CALLBACK(onSendClicked), app);
 
-    GtkWidget* sendBtn = gtk_button_new_with_label("Enviar");
-    g_signal_connect(sendBtn, "clicked", G_CALLBACK(onSendClicked), app);
+    app->sendBtn = gtk_button_new_with_label("Enviar");
+    g_signal_connect(app->sendBtn, "clicked", G_CALLBACK(onSendClicked), app);
 
     gtk_box_append(GTK_BOX(inputBar), app->msgEntry);
-    gtk_box_append(GTK_BOX(inputBar), sendBtn);
+    gtk_box_append(GTK_BOX(inputBar), app->sendBtn);
 
     gtk_box_append(GTK_BOX(centerCol), app->roomHeaderLabel);
     gtk_box_append(GTK_BOX(centerCol), scroll);

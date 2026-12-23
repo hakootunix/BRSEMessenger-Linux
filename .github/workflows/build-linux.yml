@@ -1,0 +1,89 @@
+name: Build & Release BRSEMessenger-Linux (x64)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve Version
+        id: ver
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=1.0.0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install GTK4 + OpenSSL + libcurl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config libgtk-4-dev libssl-dev libcurl4-openssl-dev dpkg-dev
+
+      - name: Configure & Build Release (C++23)
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+
+      - name: Package .deb & Portable tar.gz
+        run: |
+          mkdir -p dist pkg_deb/DEBIAN pkg_deb/usr/local/bin pkg_deb/usr/share/applications
+          cp build/brse-messenger pkg_deb/usr/local/bin/brse-messenger
+          chmod 755 pkg_deb/usr/local/bin/brse-messenger
+
+          cat << CTRL > pkg_deb/DEBIAN/control
+          Package: brse-messenger
+          Version: ${{ steps.ver.outputs.version }}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Depends: libgtk-4-1, libssl3, libcurl4
+          Maintainer: BRSE-LABS <contato@brselabs.com.br>
+          Description: BRSE Messenger Nativo para Linux (C++23 + GTK4 + AES-256-GCM)
+          CTRL
+
+          cat << DESK > pkg_deb/usr/share/applications/brse-messenger.desktop
+          [Desktop Entry]
+          Name=BRSE Messenger
+          Comment=Mensageiro Nativo C++23 com E2EE AES-256-GCM
+          Exec=/usr/local/bin/brse-messenger
+          Terminal=false
+          Type=Application
+          Categories=Network;InstantMessaging;Development;
+          DESK
+
+          dpkg-deb --build pkg_deb "dist/BRSE-Messenger-Linux-amd64-v${{ steps.ver.outputs.version }}.deb"
+          tar -czf "dist/BRSE-Messenger-Linux-x86_64-v${{ steps.ver.outputs.version }}.tar.gz" -C build brse-messenger
+
+      - name: Upload .deb Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BRSEMessengerLinux-amd64-deb
+          path: dist/*.deb
+
+      - name: Upload Portable tar.gz Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BRSEMessengerLinux-x64-Portable
+          path: dist/*.tar.gz
+
+      - name: Create GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "BRSE Messenger Linux ${{ github.ref_name }} (x64)"
+          generate_release_notes: true
+          files: |
+            dist/*.deb
+            dist/*.tar.gz
